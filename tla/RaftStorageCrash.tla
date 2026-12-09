@@ -97,7 +97,8 @@ AppendAndCommit(kind) ==
 
 \* Step 1 of applying a Normal (data) entry: mutate RocksDB graph CFs FIRST.
 \* A crash right after this step leaves lastApplied unchanged so restart replays
-\* the entry rather than skipping it.
+\* the entry rather than skipping it. (Models idempotent apply; exact-once for
+\* non-idempotent GQL INSERTs requires transactional single-WriteBatch execution.)
 ApplyDataStep1 ==
     /\ applyPhase = "idle"
     /\ lastApplied < committedIdx

@@ -1,3 +1,4 @@
+use parking_lot::Mutex;
 use rocksdb::{DBWithThreadMode, MultiThreaded, WriteBatch};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -30,6 +31,10 @@ pub type MvccResult<T> = Result<T, MvccError>;
 pub struct TimestampOracle {
     counter: AtomicU64,
     persisted: AtomicU64,
+    /// Serializes sampling, persisting, and publishing `TS_ORACLE_KEY` across
+    /// all persistence paths (`batch_write_at` and `persist_to_db`) so
+    /// concurrent writers can never regress the on-disk watermark.
+    persist_lock: Mutex<()>,
 }
 
 const TS_ORACLE_KEY: &[u8] = b"__ts_oracle_counter__";
@@ -39,6 +44,7 @@ impl TimestampOracle {
         Self {
             counter: AtomicU64::new(1),
             persisted: AtomicU64::new(0),
+            persist_lock: Mutex::new(()),
         }
     }
 
@@ -47,6 +53,7 @@ impl TimestampOracle {
         Self {
             counter: AtomicU64::new(persisted_ts + 1),
             persisted: AtomicU64::new(persisted_ts),
+            persist_lock: Mutex::new(()),
         }
     }
 
@@ -69,15 +76,21 @@ impl TimestampOracle {
 
     /// Persist the current counter to RocksDB for crash recovery.
     pub fn persist_to_db(&self, db: &DBWithThreadMode<MultiThreaded>) -> MvccResult<()> {
+        let _guard = self.persist_lock.lock();
         let val = self.counter.load(Ordering::SeqCst);
-        db.put(TS_ORACLE_KEY, val.to_be_bytes())?;
-        self.persisted.fetch_max(val, Ordering::SeqCst);
+        let next_persisted = self.persisted.load(Ordering::SeqCst).max(val);
+        db.put(TS_ORACLE_KEY, next_persisted.to_be_bytes())?;
+        self.persisted.store(next_persisted, Ordering::SeqCst);
         Ok(())
     }
 
     /// Highest timestamp known to be durably persisted in RocksDB.
     pub fn persisted(&self) -> u64 {
         self.persisted.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn lock_persist(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.persist_lock.lock()
     }
 
     /// Record that `ts` has been durably persisted in RocksDB.
@@ -291,6 +304,7 @@ impl MvccStore {
                 None => batch.put_cf(&cf, &versioned, TOMBSTONE),
             }
         }
+        let _guard = self.ts_oracle.lock_persist();
         let next_persisted = self.ts_oracle.persisted().max(timestamp);
         batch.put(TS_ORACLE_KEY, next_persisted.to_be_bytes());
         self.db.write(batch)?;
@@ -523,5 +537,43 @@ mod tests {
         assert_eq!(store.get_at(cf, b"k1", 10).unwrap(), Some(b"val1".to_vec()));
         assert_eq!(store.get_at(cf, b"k2", 10).unwrap(), Some(b"val2".to_vec()));
         assert_eq!(store.get_at(cf, b"k3", 10).unwrap(), Some(b"val3".to_vec()));
+    }
+
+    #[test]
+    fn test_concurrent_batch_write_at_never_regresses_persisted_timestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let max_ts = 50u64;
+        {
+            let engine = StorageEngine::open(dir.path(), &StorageConfig::default()).unwrap();
+            let ts = Arc::new(TimestampOracle::new());
+            let store = Arc::new(MvccStore::new(engine.raw_db().clone(), ts));
+
+            let mut handles = Vec::new();
+            // Intentionally issue higher and lower timestamps concurrently across threads
+            for t in (1..=max_ts).rev() {
+                let store = store.clone();
+                handles.push(std::thread::spawn(move || {
+                    let key = format!("k_{}", t);
+                    store
+                        .batch_write_at(&[("default", key.as_bytes(), Some(b"v"))], t)
+                        .unwrap();
+                    if t % 5 == 0 {
+                        store.persist_timestamp().unwrap();
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        }
+
+        let engine = StorageEngine::open(dir.path(), &StorageConfig::default()).unwrap();
+        let reloaded = TimestampOracle::load_from_db(engine.raw_db());
+        assert!(
+            reloaded.current() > max_ts,
+            "reloaded timestamp {} must exceed max written {}",
+            reloaded.current(),
+            max_ts
+        );
     }
 }
