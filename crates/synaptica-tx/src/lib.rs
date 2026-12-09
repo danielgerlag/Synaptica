@@ -440,4 +440,79 @@ mod tests {
             Some(b"done".to_vec())
         );
     }
+
+    #[test]
+    fn test_gc_preserves_conflict_detection_for_active_long_running_tx() {
+        let (_dir, tm) = setup();
+
+        // Start a long-running transaction before any writes to hot_key
+        let mut long_tx = tm.begin();
+        assert_eq!(long_tx.get("default", b"hot_key").unwrap(), None);
+
+        // Another transaction commits hot_key
+        let mut writer = tm.begin();
+        writer.put("default", b"hot_key", b"committed_v1").unwrap();
+        let writer_ts = tm.commit(&mut writer).unwrap();
+
+        // Aggressive manual GC attempts to prune past writer_ts; must be clamped
+        // by long_tx's active snapshot so conflict history is preserved.
+        tm.gc_committed_writes(writer_ts + 100);
+        assert_eq!(tm.safe_gc_watermark(), long_tx.snapshot_ts);
+
+        // long_tx tries to write hot_key and commit -> MUST detect WriteConflict
+        long_tx.put("default", b"hot_key", b"stale_overwrite").unwrap();
+        assert!(matches!(tm.commit(&mut long_tx), Err(TxError::WriteConflict)));
+
+        // Once long_tx is dropped, safe_gc_watermark advances to writer_ts
+        drop(long_tx);
+        assert_eq!(tm.safe_gc_watermark(), writer_ts);
+    }
+
+    #[test]
+    fn test_timestamp_oracle_persisted_atomically_across_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let first_commit_ts;
+        {
+            let engine = StorageEngine::open(dir.path(), &StorageConfig::default()).unwrap();
+            let ts_oracle = Arc::new(engine.load_timestamp_oracle());
+            let store = Arc::new(engine.create_mvcc_store(ts_oracle.clone()));
+            let tm = TransactionManager::new(store, ts_oracle);
+
+            // Commit fewer than 100 transactions (previously TS_ORACLE_KEY stayed 0)
+            let mut tx = tm.begin();
+            tx.put("default", b"durable_key", b"v1").unwrap();
+            first_commit_ts = tm.commit(&mut tx).unwrap();
+        }
+
+        // Simulate restart from disk
+        let engine = StorageEngine::open(dir.path(), &StorageConfig::default()).unwrap();
+        let ts_oracle = Arc::new(engine.load_timestamp_oracle());
+        let store = Arc::new(engine.create_mvcc_store(ts_oracle.clone()));
+        let tm = TransactionManager::new(store, ts_oracle);
+
+        // Must see previously committed data and issue strictly greater timestamps
+        let snap = tm.snapshot();
+        assert_eq!(
+            snap.get("default", b"durable_key").unwrap(),
+            Some(b"v1".to_vec())
+        );
+
+        let mut tx2 = tm.begin();
+        assert_eq!(
+            tx2.get("default", b"durable_key").unwrap(),
+            Some(b"v1".to_vec())
+        );
+        tx2.put("default", b"durable_key", b"v2").unwrap();
+        let second_commit_ts = tm.commit(&mut tx2).unwrap();
+        assert!(second_commit_ts > first_commit_ts);
+    }
+
+    #[test]
+    fn test_commit_after_rollback_returns_already_rolled_back() {
+        let (_dir, tm) = setup();
+        let mut tx = tm.begin();
+        tx.put("default", b"k", b"v").unwrap();
+        tm.rollback(&mut tx).unwrap();
+        assert!(matches!(tm.commit(&mut tx), Err(TxError::AlreadyRolledBack)));
+    }
 }

@@ -211,6 +211,17 @@ impl StorageEngine {
         Ok(())
     }
 
+    /// Atomically write multiple entries to `RAFT_META` in a single RocksDB WriteBatch.
+    pub fn raft_meta_put_batch(&self, entries: &[(&[u8], &[u8])]) -> StorageResult<()> {
+        let cf = self.cf(ColumnFamilies::RAFT_META)?;
+        let mut batch = WriteBatch::default();
+        for (key, value) in entries {
+            batch.put_cf(&cf, key, value);
+        }
+        self.db.write(batch)?;
+        Ok(())
+    }
+
     pub fn raft_meta_delete(&self, key: &[u8]) -> StorageResult<()> {
         let cf = self.cf(ColumnFamilies::RAFT_META)?;
         self.db.delete_cf(&cf, key)?;
@@ -220,6 +231,17 @@ impl StorageEngine {
     pub fn raft_log_put(&self, key: &[u8], value: &[u8]) -> StorageResult<()> {
         let cf = self.cf(ColumnFamilies::RAFT_LOG)?;
         self.db.put_cf(&cf, key, value)?;
+        Ok(())
+    }
+
+    /// Atomically append multiple entries to `RAFT_LOG` in a single RocksDB WriteBatch.
+    pub fn raft_log_put_batch(&self, entries: &[(&[u8], &[u8])]) -> StorageResult<()> {
+        let cf = self.cf(ColumnFamilies::RAFT_LOG)?;
+        let mut batch = WriteBatch::default();
+        for (key, value) in entries {
+            batch.put_cf(&cf, key, value);
+        }
+        self.db.write(batch)?;
         Ok(())
     }
 

@@ -29,6 +29,7 @@ pub type MvccResult<T> = Result<T, MvccError>;
 /// Timestamp oracle: generates monotonically increasing timestamps.
 pub struct TimestampOracle {
     counter: AtomicU64,
+    persisted: AtomicU64,
 }
 
 const TS_ORACLE_KEY: &[u8] = b"__ts_oracle_counter__";
@@ -37,6 +38,7 @@ impl TimestampOracle {
     pub fn new() -> Self {
         Self {
             counter: AtomicU64::new(1),
+            persisted: AtomicU64::new(0),
         }
     }
 
@@ -44,6 +46,7 @@ impl TimestampOracle {
     pub fn new_from_persisted(persisted_ts: u64) -> Self {
         Self {
             counter: AtomicU64::new(persisted_ts + 1),
+            persisted: AtomicU64::new(persisted_ts),
         }
     }
 
@@ -68,7 +71,18 @@ impl TimestampOracle {
     pub fn persist_to_db(&self, db: &DBWithThreadMode<MultiThreaded>) -> MvccResult<()> {
         let val = self.counter.load(Ordering::SeqCst);
         db.put(TS_ORACLE_KEY, val.to_be_bytes())?;
+        self.persisted.fetch_max(val, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// Highest timestamp known to be durably persisted in RocksDB.
+    pub fn persisted(&self) -> u64 {
+        self.persisted.load(Ordering::SeqCst)
+    }
+
+    /// Record that `ts` has been durably persisted in RocksDB.
+    pub(crate) fn record_persisted(&self, ts: u64) {
+        self.persisted.fetch_max(ts, Ordering::SeqCst);
     }
 
     pub fn next(&self) -> u64 {
@@ -229,6 +243,9 @@ impl MvccStore {
 
         for item in iter {
             let (k, v) = item?;
+            if k.as_ref() == TS_ORACLE_KEY {
+                continue;
+            }
             let key_prefix = extract_key_prefix(&k);
 
             // Stop if we've left our scan prefix
@@ -255,7 +272,9 @@ impl MvccStore {
         Ok(results)
     }
 
-    /// Batch write multiple versioned operations (puts and deletes) atomically.
+    /// Batch write multiple versioned operations (puts and deletes) atomically,
+    /// persisting `TS_ORACLE_KEY` in the same WriteBatch so crash recovery never
+    /// reuses a committed timestamp (see `tla/MvccSnapshotIsolation.tla`).
     pub fn batch_write_at(
         &self,
         writes: &[(&str, &[u8], Option<&[u8]>)], // (cf_name, key, value) — None = tombstone
@@ -272,7 +291,10 @@ impl MvccStore {
                 None => batch.put_cf(&cf, &versioned, TOMBSTONE),
             }
         }
+        let next_persisted = self.ts_oracle.persisted().max(timestamp);
+        batch.put(TS_ORACLE_KEY, next_persisted.to_be_bytes());
         self.db.write(batch)?;
+        self.ts_oracle.record_persisted(next_persisted);
         Ok(())
     }
 
@@ -316,6 +338,9 @@ impl MvccStore {
 
         for item in iter {
             let (k, _v) = item?;
+            if k.as_ref() == TS_ORACLE_KEY {
+                continue;
+            }
             let key_prefix = extract_key_prefix(&k);
 
             if !key_prefix.starts_with(prefix) {

@@ -78,6 +78,9 @@ pub enum LogEntry {
     Abort {
         tx_id: DistributedTxId,
     },
+    Complete {
+        tx_id: DistributedTxId,
+    },
 }
 
 /// Write-ahead log for 2PC decisions.
@@ -172,6 +175,57 @@ impl DistributedTxLog {
         self.persist_entry(&entry);
     }
 
+    /// Record that all participants acknowledged the final commit/abort decision.
+    pub fn log_complete(&mut self, tx_id: &DistributedTxId) {
+        let entry = LogEntry::Complete {
+            tx_id: tx_id.clone(),
+        };
+        self.entries.push(entry.clone());
+        self.persist_entry(&entry);
+    }
+
+    /// Reconstruct per-transaction coordinator state from the WAL entries
+    /// (matches `CoordinatorRecover` in `tla/TwoPhaseCommit.tla`).
+    pub fn reconstruct_states(&self) -> HashMap<DistributedTxId, (DistributedTxState, Vec<PartitionId>)> {
+        let mut records: HashMap<DistributedTxId, (DistributedTxState, Vec<PartitionId>)> =
+            HashMap::new();
+        for entry in &self.entries {
+            match entry {
+                LogEntry::Prepare {
+                    tx_id,
+                    participants,
+                } => {
+                    records
+                        .entry(tx_id.clone())
+                        .or_insert_with(|| (DistributedTxState::Preparing, participants.clone()));
+                }
+                LogEntry::Commit { tx_id } => {
+                    records
+                        .entry(tx_id.clone())
+                        .and_modify(|(state, _)| *state = DistributedTxState::Committing)
+                        .or_insert_with(|| (DistributedTxState::Committing, Vec::new()));
+                }
+                LogEntry::Abort { tx_id } => {
+                    records
+                        .entry(tx_id.clone())
+                        .and_modify(|(state, _)| *state = DistributedTxState::Aborting)
+                        .or_insert_with(|| (DistributedTxState::Aborting, Vec::new()));
+                }
+                LogEntry::Complete { tx_id } => {
+                    if let Some((state, _)) = records.get_mut(tx_id) {
+                        *state = match state {
+                            DistributedTxState::Committing | DistributedTxState::Committed => {
+                                DistributedTxState::Committed
+                            }
+                            _ => DistributedTxState::Aborted,
+                        };
+                    }
+                }
+            }
+        }
+        records
+    }
+
     /// Return transaction IDs that have a prepare record but no commit/abort
     /// (i.e. in-doubt transactions that need resolution after a crash).
     pub fn in_doubt_transactions(&self) -> Vec<DistributedTxId> {
@@ -181,7 +235,9 @@ impl DistributedTxLog {
                 LogEntry::Prepare { tx_id, .. } => {
                     prepared.entry(tx_id.clone()).or_insert(true);
                 }
-                LogEntry::Commit { tx_id } | LogEntry::Abort { tx_id } => {
+                LogEntry::Commit { tx_id }
+                | LogEntry::Abort { tx_id }
+                | LogEntry::Complete { tx_id } => {
                     prepared.insert(tx_id.clone(), false);
                 }
             }
@@ -217,10 +273,38 @@ pub struct TwoPhaseCoordinator {
 
 impl TwoPhaseCoordinator {
     pub fn new(participants: HashMap<PartitionId, Arc<dyn ParticipantHandle>>) -> Self {
+        Self::with_log(participants, DistributedTxLog::new())
+    }
+
+    /// Create a coordinator backed by an existing or recovered WAL, hydrating
+    /// in-memory transaction records from durable WAL entries.
+    pub fn with_log(
+        participants: HashMap<PartitionId, Arc<dyn ParticipantHandle>>,
+        log: DistributedTxLog,
+    ) -> Self {
+        let mut max_id = 0u64;
+        let mut transactions = HashMap::new();
+        for (tx_id, (state, tx_participants)) in log.reconstruct_states() {
+            if let Some(num) = tx_id
+                .0
+                .strip_prefix("dtx-")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                max_id = max_id.max(num);
+            }
+            transactions.insert(
+                tx_id,
+                TxRecord {
+                    state,
+                    participants: tx_participants,
+                },
+            );
+        }
+
         Self {
-            next_id: Mutex::new(1),
-            transactions: Mutex::new(HashMap::new()),
-            log: Mutex::new(DistributedTxLog::new()),
+            next_id: Mutex::new(max_id + 1),
+            transactions: Mutex::new(transactions),
+            log: Mutex::new(log),
             participants,
         }
     }
@@ -302,25 +386,40 @@ impl TwoPhaseCoordinator {
     }
 
     /// Phase 2 (commit) – tell all prepared participants to commit.
+    ///
+    /// Idempotently retryable from `Committing` if a participant previously
+    /// returned a transient error (see `tla/TwoPhaseCommit.tla`).
     pub fn commit(&self, tx_id: &DistributedTxId) -> Result<(), DistributedTxError> {
         let participant_ids: Vec<PartitionId>;
+        let need_log_commit: bool;
         {
             let mut txns = self.transactions.lock();
             let record = txns
                 .get_mut(tx_id)
                 .ok_or(DistributedTxError::CoordinatorFailed)?;
             match record.state {
-                DistributedTxState::Prepared => {}
+                DistributedTxState::Prepared => {
+                    record.state = DistributedTxState::Committing;
+                    need_log_commit = true;
+                }
+                DistributedTxState::Committing => {
+                    need_log_commit = false;
+                }
                 DistributedTxState::Committed => return Err(DistributedTxError::AlreadyCommitted),
-                DistributedTxState::Aborted => return Err(DistributedTxError::AlreadyAborted),
-                _ => return Err(DistributedTxError::CoordinatorFailed),
+                DistributedTxState::Aborting | DistributedTxState::Aborted => {
+                    return Err(DistributedTxError::AlreadyAborted);
+                }
+                DistributedTxState::Initiated | DistributedTxState::Preparing => {
+                    return Err(DistributedTxError::CoordinatorFailed);
+                }
             }
-            record.state = DistributedTxState::Committing;
             participant_ids = record.participants.clone();
         }
 
         // WAL: record commit decision *before* telling participants
-        self.log.lock().log_commit(tx_id);
+        if need_log_commit {
+            self.log.lock().log_commit(tx_id);
+        }
 
         for pid in &participant_ids {
             let handle = self
@@ -330,7 +429,8 @@ impl TwoPhaseCoordinator {
             handle.commit(tx_id)?;
         }
 
-        // Transition to Committed
+        // All participants acknowledged commit; record completion durably
+        self.log.lock().log_complete(tx_id);
         {
             let mut txns = self.transactions.lock();
             let record = txns.get_mut(tx_id).unwrap();
@@ -340,33 +440,56 @@ impl TwoPhaseCoordinator {
     }
 
     /// Abort – tell all participants to roll back.
+    ///
+    /// Forbidden once a commit decision has been logged (`Committing` or
+    /// `Committed`) to preserve atomicity across participants.
     pub fn abort(&self, tx_id: &DistributedTxId) -> Result<(), DistributedTxError> {
         let participant_ids: Vec<PartitionId>;
+        let need_log_abort: bool;
         {
             let mut txns = self.transactions.lock();
             let record = txns
                 .get_mut(tx_id)
                 .ok_or(DistributedTxError::CoordinatorFailed)?;
             match record.state {
-                DistributedTxState::Committed => return Err(DistributedTxError::AlreadyCommitted),
+                DistributedTxState::Committing | DistributedTxState::Committed => {
+                    return Err(DistributedTxError::AlreadyCommitted);
+                }
                 DistributedTxState::Aborted => return Err(DistributedTxError::AlreadyAborted),
-                _ => {}
+                DistributedTxState::Aborting => {
+                    need_log_abort = false;
+                }
+                DistributedTxState::Initiated
+                | DistributedTxState::Preparing
+                | DistributedTxState::Prepared => {
+                    record.state = DistributedTxState::Aborting;
+                    need_log_abort = true;
+                }
             }
-            record.state = DistributedTxState::Aborting;
             participant_ids = record.participants.clone();
         }
 
-        // WAL: record abort decision
-        self.log.lock().log_abort(tx_id);
-
-        for pid in &participant_ids {
-            if let Some(handle) = self.participants.get(pid) {
-                // Best-effort: we still try remaining participants even if one fails.
-                let _ = handle.abort(tx_id);
-            }
+        // WAL: record abort decision *before* telling participants
+        if need_log_abort {
+            self.log.lock().log_abort(tx_id);
         }
 
-        // Transition to Aborted
+        let mut first_err: Option<DistributedTxError> = None;
+        for pid in &participant_ids {
+            if let Some(handle) = self.participants.get(pid) {
+                if let Err(e) = handle.abort(tx_id) {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+
+        // All participants acknowledged abort; record completion durably
+        self.log.lock().log_complete(tx_id);
         {
             let mut txns = self.transactions.lock();
             let record = txns.get_mut(tx_id).unwrap();
@@ -382,6 +505,46 @@ impl TwoPhaseCoordinator {
     pub fn recover(&self) -> Result<Vec<DistributedTxId>, DistributedTxError> {
         let log = self.log.lock();
         Ok(log.in_doubt_transactions())
+    }
+
+    /// Drive all non-terminal transactions recovered from the WAL to completion:
+    /// - `Committing` -> replay `commit()` to all participants
+    /// - `Aborting` -> replay `abort()` to all participants
+    /// - `Preparing` / `Prepared` (in-doubt) -> Presumed Abort via `abort()`
+    pub fn recover_and_resolve(
+        &self,
+    ) -> Result<Vec<(DistributedTxId, DistributedTxState)>, DistributedTxError> {
+        let pending: Vec<(DistributedTxId, DistributedTxState)> = {
+            let txns = self.transactions.lock();
+            txns.iter()
+                .filter(|(_, r)| {
+                    !matches!(
+                        r.state,
+                        DistributedTxState::Committed | DistributedTxState::Aborted
+                    )
+                })
+                .map(|(id, r)| (id.clone(), r.state.clone()))
+                .collect()
+        };
+
+        let mut resolved = Vec::with_capacity(pending.len());
+        for (tx_id, state) in pending {
+            match state {
+                DistributedTxState::Committing => {
+                    self.commit(&tx_id)?;
+                    resolved.push((tx_id, DistributedTxState::Committed));
+                }
+                DistributedTxState::Aborting
+                | DistributedTxState::Initiated
+                | DistributedTxState::Preparing
+                | DistributedTxState::Prepared => {
+                    self.abort(&tx_id)?;
+                    resolved.push((tx_id, DistributedTxState::Aborted));
+                }
+                DistributedTxState::Committed | DistributedTxState::Aborted => {}
+            }
+        }
+        Ok(resolved)
     }
 
     /// Retrieve the current state of a distributed transaction.
@@ -588,5 +751,133 @@ mod tests {
 
         let _ = std::fs::remove_file(&wal_path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// Participant that fails its first commit attempt, then succeeds on retry.
+    struct FlakyCommitParticipant {
+        fail_once: AtomicBool,
+        committed: AtomicBool,
+        aborted: AtomicBool,
+    }
+
+    impl FlakyCommitParticipant {
+        fn new() -> Self {
+            Self {
+                fail_once: AtomicBool::new(true),
+                committed: AtomicBool::new(false),
+                aborted: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl ParticipantHandle for FlakyCommitParticipant {
+        fn prepare(&self, _tx_id: &DistributedTxId) -> Result<bool, DistributedTxError> {
+            Ok(true)
+        }
+        fn commit(&self, _tx_id: &DistributedTxId) -> Result<(), DistributedTxError> {
+            if self.fail_once.swap(false, Ordering::SeqCst) {
+                return Err(DistributedTxError::Timeout);
+            }
+            self.committed.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn abort(&self, _tx_id: &DistributedTxId) -> Result<(), DistributedTxError> {
+            self.aborted.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_abort_forbidden_during_committing_and_commit_retry_succeeds() {
+        let p1 = Arc::new(YesParticipant::new());
+        let p2 = Arc::new(FlakyCommitParticipant::new());
+
+        let mut handles: HashMap<PartitionId, Arc<dyn ParticipantHandle>> = HashMap::new();
+        handles.insert(make_pid("p1"), p1.clone());
+        handles.insert(make_pid("p2"), p2.clone());
+
+        let coord = TwoPhaseCoordinator::new(handles);
+        let tx = coord.begin_distributed_tx();
+        assert!(coord
+            .prepare(&tx, vec![make_pid("p1"), make_pid("p2")])
+            .unwrap());
+
+        // First commit attempt commits p1, fails transiently on p2 -> stays Committing
+        assert!(matches!(
+            coord.commit(&tx),
+            Err(DistributedTxError::Timeout)
+        ));
+        assert_eq!(coord.state(&tx), Some(DistributedTxState::Committing));
+
+        // Abort MUST be rejected once Commit decision is logged (prevents split-brain)
+        assert!(matches!(
+            coord.abort(&tx),
+            Err(DistributedTxError::AlreadyCommitted)
+        ));
+        assert!(!p2.aborted.load(Ordering::SeqCst));
+
+        // Retrying commit idempotently succeeds and completes on all participants
+        coord.commit(&tx).unwrap();
+        assert_eq!(coord.state(&tx), Some(DistributedTxState::Committed));
+        assert!(p1.committed.load(Ordering::SeqCst));
+        assert!(p2.committed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_wal_crash_recovery_resolves_committing_and_in_doubt() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_path = dir.path().join("recovery.wal");
+
+        let tx_commit = DistributedTxId("dtx-1".to_string());
+        let tx_indoubt = DistributedTxId("dtx-2".to_string());
+        let pids = vec![make_pid("p1"), make_pid("p2")];
+
+        // Simulate coordinator crash: tx_commit logged Commit without Complete;
+        // tx_indoubt logged Prepare without Commit or Abort.
+        {
+            let mut log = DistributedTxLog::with_path(&wal_path).unwrap();
+            log.log_prepare(&tx_commit, &pids);
+            log.log_commit(&tx_commit);
+            log.log_prepare(&tx_indoubt, &pids);
+        }
+
+        let p1 = Arc::new(YesParticipant::new());
+        let p2 = Arc::new(YesParticipant::new());
+        let mut handles: HashMap<PartitionId, Arc<dyn ParticipantHandle>> = HashMap::new();
+        handles.insert(make_pid("p1"), p1.clone());
+        handles.insert(make_pid("p2"), p2.clone());
+
+        let recovered_log = DistributedTxLog::recover_from_file(&wal_path).unwrap();
+        let coord = TwoPhaseCoordinator::with_log(handles, recovered_log);
+
+        assert_eq!(
+            coord.state(&tx_commit),
+            Some(DistributedTxState::Committing)
+        );
+        assert_eq!(
+            coord.state(&tx_indoubt),
+            Some(DistributedTxState::Preparing)
+        );
+
+        let resolved = coord.recover_and_resolve().unwrap();
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(coord.state(&tx_commit), Some(DistributedTxState::Committed));
+        assert_eq!(coord.state(&tx_indoubt), Some(DistributedTxState::Aborted));
+        assert!(p1.committed.load(Ordering::SeqCst));
+        assert!(p2.committed.load(Ordering::SeqCst));
+        assert!(p1.aborted.load(Ordering::SeqCst));
+        assert!(p2.aborted.load(Ordering::SeqCst));
+
+        // Subsequent restart sees both transactions as already complete
+        let reloaded = DistributedTxLog::recover_from_file(&wal_path).unwrap();
+        let states = reloaded.reconstruct_states();
+        assert_eq!(
+            states.get(&tx_commit).map(|(s, _)| s),
+            Some(&DistributedTxState::Committed)
+        );
+        assert_eq!(
+            states.get(&tx_indoubt).map(|(s, _)| s),
+            Some(&DistributedTxState::Aborted)
+        );
     }
 }
