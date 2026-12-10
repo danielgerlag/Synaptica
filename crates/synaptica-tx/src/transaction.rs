@@ -1,3 +1,5 @@
+use parking_lot::RwLock;
+use std::collections::HashMap;
 use std::sync::Arc;
 use synaptica_storage::mvcc::MvccStore;
 use thiserror::Error;
@@ -49,17 +51,24 @@ pub struct Transaction {
     pub state: TxState,
     write_set: Vec<BufferedWrite>,
     store: Arc<MvccStore>,
+    active_snapshots: Arc<RwLock<HashMap<u64, u64>>>,
 }
 
 impl Transaction {
     /// Begin a new transaction.
-    pub(crate) fn new(id: u64, snapshot_ts: u64, store: Arc<MvccStore>) -> Self {
+    pub(crate) fn new(
+        id: u64,
+        snapshot_ts: u64,
+        store: Arc<MvccStore>,
+        active_snapshots: Arc<RwLock<HashMap<u64, u64>>>,
+    ) -> Self {
         Self {
             id,
             snapshot_ts,
             state: TxState::Active,
             write_set: Vec::new(),
             store,
+            active_snapshots,
         }
     }
 
@@ -109,5 +118,11 @@ impl Transaction {
     /// Get the write set (for conflict detection).
     pub fn write_set(&self) -> &[BufferedWrite] {
         &self.write_set
+    }
+}
+
+impl Drop for Transaction {
+    fn drop(&mut self) {
+        self.active_snapshots.write().remove(&self.id);
     }
 }

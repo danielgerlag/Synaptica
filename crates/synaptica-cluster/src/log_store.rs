@@ -27,15 +27,24 @@ const LAST_PURGED_KEY: &[u8] = b"raft_last_purged";
 const COMMITTED_KEY: &[u8] = b"raft_committed";
 const LAST_APPLIED_KEY: &[u8] = b"raft_last_applied";
 const LAST_MEMBERSHIP_KEY: &[u8] = b"raft_last_membership";
+const SNAPSHOT_META_KEY: &[u8] = b"raft_snapshot_meta";
+const SNAPSHOT_DATA_KEY: &[u8] = b"raft_snapshot_data";
 
 /// RocksDB-backed Raft log and state store.
 ///
 /// Stores log entries in RAFT_LOG column family (key = big-endian u64 index).
-/// Stores metadata (vote, purged marker, applied state, membership) in RAFT_META.
+/// Stores metadata (vote, purged marker, applied state, membership, snapshots)
+/// in RAFT_META. Crash-recovery ordering follows `tla/RaftStorageCrash.tla`.
 pub struct RocksLogStore {
     storage: Arc<StorageEngine>,
     applier: Option<Arc<StateMachineApplier>>,
-    current_snapshot: RwLock<Option<StoredSnapshot>>,
+    current_snapshot: RwLock<SnapshotCache>,
+}
+
+#[derive(Debug, Clone)]
+enum SnapshotCache {
+    Unloaded,
+    Loaded(Option<StoredSnapshot>),
 }
 
 #[derive(Debug, Clone)]
@@ -49,7 +58,7 @@ impl RocksLogStore {
         Self {
             storage,
             applier: None,
-            current_snapshot: RwLock::new(None),
+            current_snapshot: RwLock::new(SnapshotCache::Unloaded),
         }
     }
 
@@ -58,8 +67,30 @@ impl RocksLogStore {
         Self {
             storage,
             applier: Some(applier),
-            current_snapshot: RwLock::new(None),
+            current_snapshot: RwLock::new(SnapshotCache::Unloaded),
         }
+    }
+
+    fn load_persisted_snapshot(&self) -> Result<Option<StoredSnapshot>, StorageError<NodeId>> {
+        let Some(meta_bytes) = self
+            .meta_get(SNAPSHOT_META_KEY)
+            .map_err(|e| StorageIOError::read_snapshot(None, &e))?
+        else {
+            return Ok(None);
+        };
+        let meta: SnapshotMeta<NodeId, BasicNode> = bincode::deserialize(&meta_bytes)
+            .map_err(|e| StorageIOError::read_snapshot(None, &*e))?;
+        let data = self
+            .meta_get(SNAPSHOT_DATA_KEY)
+            .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?
+            .ok_or_else(|| {
+                let err = std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "persisted raft snapshot metadata found without snapshot data",
+                );
+                StorageIOError::read_snapshot(Some(meta.signature()), &err)
+            })?;
+        Ok(Some(StoredSnapshot { meta, data }))
     }
 
     fn index_to_key(index: u64) -> [u8; 8] {
@@ -75,12 +106,16 @@ impl RocksLogStore {
         self.storage.raft_meta_put(key, value)
     }
 
+    fn meta_put_batch(&self, entries: &[(&[u8], &[u8])]) -> StorageResult<()> {
+        self.storage.raft_meta_put_batch(entries)
+    }
+
     fn meta_delete(&self, key: &[u8]) -> StorageResult<()> {
         self.storage.raft_meta_delete(key)
     }
 
-    fn log_put(&self, key: &[u8], value: &[u8]) -> StorageResult<()> {
-        self.storage.raft_log_put(key, value)
+    fn log_put_batch(&self, entries: &[(&[u8], &[u8])]) -> StorageResult<()> {
+        self.storage.raft_log_put_batch(entries)
     }
 
     fn log_delete(&self, key: &[u8]) -> StorageResult<()> {
@@ -300,12 +335,20 @@ impl RaftStorage<TypeConfig> for Arc<RocksLogStore> {
     where
         I: IntoIterator<Item = Entry<TypeConfig>> + OptionalSend,
     {
+        let mut serialized: Vec<([u8; 8], Vec<u8>)> = Vec::new();
         for entry in entries {
             let key = RocksLogStore::index_to_key(entry.log_id.index);
             let value = bincode::serialize(&entry)
                 .map_err(|e| StorageIOError::write_log_entry(entry.log_id, &*e))?;
-            self.log_put(&key, &value)
-                .map_err(|e| StorageIOError::write_log_entry(entry.log_id, &e))?;
+            serialized.push((key, value));
+        }
+        if !serialized.is_empty() {
+            let batch_refs: Vec<(&[u8], &[u8])> = serialized
+                .iter()
+                .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                .collect();
+            self.log_put_batch(&batch_refs)
+                .map_err(|e| StorageIOError::write_logs(&e))?;
         }
         Ok(())
     }
@@ -316,13 +359,13 @@ impl RaftStorage<TypeConfig> for Arc<RocksLogStore> {
     ) -> Result<Vec<RaftResponse>, StorageError<NodeId>> {
         let mut responses = Vec::with_capacity(entries.len());
         for entry in entries {
-            let bytes =
+            let applied_bytes =
                 bincode::serialize(&entry.log_id).map_err(|e| StorageIOError::write(&*e))?;
-            self.meta_put(LAST_APPLIED_KEY, &bytes)
-                .map_err(|e| StorageIOError::write(&e))?;
 
             match &entry.payload {
                 openraft::EntryPayload::Blank => {
+                    self.meta_put(LAST_APPLIED_KEY, &applied_bytes)
+                        .map_err(|e| StorageIOError::write(&e))?;
                     responses.push(RaftResponse {
                         success: true,
                         ..RaftResponse::default()
@@ -330,16 +373,24 @@ impl RaftStorage<TypeConfig> for Arc<RocksLogStore> {
                 }
                 openraft::EntryPayload::Membership(mem) => {
                     let stored = StoredMembership::new(Some(entry.log_id), mem.clone());
-                    let bytes =
+                    let mem_bytes =
                         bincode::serialize(&stored).map_err(|e| StorageIOError::write(&*e))?;
-                    self.meta_put(LAST_MEMBERSHIP_KEY, &bytes)
-                        .map_err(|e| StorageIOError::write(&e))?;
+                    // Persist membership and last_applied atomically (RaftStorageCrash.tla)
+                    self.meta_put_batch(&[
+                        (LAST_MEMBERSHIP_KEY, mem_bytes.as_slice()),
+                        (LAST_APPLIED_KEY, applied_bytes.as_slice()),
+                    ])
+                    .map_err(|e| StorageIOError::write(&e))?;
                     responses.push(RaftResponse {
                         success: true,
                         ..RaftResponse::default()
                     });
                 }
                 openraft::EntryPayload::Normal(ref req) => {
+                    // Apply state-machine mutation BEFORE advancing LAST_APPLIED_KEY so
+                    // a crash before completion replays rather than silently dropping the entry.
+                    // Note: exact-once replay for non-idempotent INSERTs (fresh node UUIDs)
+                    // requires transactional single-WriteBatch execution in synaptica-exec.
                     let response = if let Some(ref applier) = self.applier {
                         applier.apply(req)
                     } else {
@@ -348,6 +399,8 @@ impl RaftStorage<TypeConfig> for Arc<RocksLogStore> {
                             ..RaftResponse::default()
                         }
                     };
+                    self.meta_put(LAST_APPLIED_KEY, &applied_bytes)
+                        .map_err(|e| StorageIOError::write(&e))?;
                     responses.push(response);
                 }
             }
@@ -375,36 +428,65 @@ impl RaftStorage<TypeConfig> for Arc<RocksLogStore> {
         let data = snapshot.into_inner();
         tracing::info!(snapshot_size = data.len(), "installing snapshot");
 
-        if let Some(ref last) = meta.last_log_id {
-            let bytes = bincode::serialize(last).map_err(|e| StorageIOError::write(&*e))?;
-            self.meta_put(LAST_APPLIED_KEY, &bytes)
-                .map_err(|e| StorageIOError::write(&e))?;
-        }
+        let last_bytes = meta
+            .last_log_id
+            .as_ref()
+            .map(bincode::serialize)
+            .transpose()
+            .map_err(|e| StorageIOError::write(&*e))?;
         let mem_bytes =
             bincode::serialize(&meta.last_membership).map_err(|e| StorageIOError::write(&*e))?;
-        self.meta_put(LAST_MEMBERSHIP_KEY, &mem_bytes)
+        let snap_meta_bytes =
+            bincode::serialize(meta).map_err(|e| StorageIOError::write(&*e))?;
+
+        // Persist snapshot, membership, and last_applied atomically in RAFT_META
+        let mut batch: Vec<(&[u8], &[u8])> = Vec::with_capacity(4);
+        if let Some(ref bytes) = last_bytes {
+            batch.push((LAST_APPLIED_KEY, bytes.as_slice()));
+        }
+        batch.push((LAST_MEMBERSHIP_KEY, mem_bytes.as_slice()));
+        batch.push((SNAPSHOT_META_KEY, snap_meta_bytes.as_slice()));
+        batch.push((SNAPSHOT_DATA_KEY, data.as_slice()));
+        self.meta_put_batch(&batch)
             .map_err(|e| StorageIOError::write(&e))?;
 
         // Now safe to await — no cf handles live
         let mut current = self.current_snapshot.write().await;
-        *current = Some(StoredSnapshot {
+        *current = SnapshotCache::Loaded(Some(StoredSnapshot {
             meta: meta.clone(),
             data,
-        });
+        }));
         Ok(())
     }
 
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<openraft::storage::Snapshot<TypeConfig>>, StorageError<NodeId>> {
-        let snap = self.current_snapshot.read().await;
-        match &*snap {
-            Some(s) => Ok(Some(openraft::storage::Snapshot {
+        {
+            let snap = self.current_snapshot.read().await;
+            if let SnapshotCache::Loaded(ref opt) = *snap {
+                return Ok(opt.as_ref().map(|s| openraft::storage::Snapshot {
+                    meta: s.meta.clone(),
+                    snapshot: Box::new(std::io::Cursor::new(s.data.clone())),
+                }));
+            }
+        }
+
+        let mut current = self.current_snapshot.write().await;
+        if let SnapshotCache::Loaded(ref opt) = *current {
+            return Ok(opt.as_ref().map(|s| openraft::storage::Snapshot {
                 meta: s.meta.clone(),
                 snapshot: Box::new(std::io::Cursor::new(s.data.clone())),
-            })),
-            None => Ok(None),
+            }));
         }
+
+        let loaded = self.load_persisted_snapshot()?;
+        let result = loaded.as_ref().map(|s| openraft::storage::Snapshot {
+            meta: s.meta.clone(),
+            snapshot: Box::new(std::io::Cursor::new(s.data.clone())),
+        });
+        *current = SnapshotCache::Loaded(loaded);
+        Ok(result)
     }
 }
 
@@ -441,6 +523,15 @@ impl openraft::RaftSnapshotBuilder<TypeConfig> for Arc<RocksLogStore> {
             snapshot_id,
         };
 
+        // Persist snapshot durably in RAFT_META so it survives node restarts
+        let snap_meta_bytes =
+            bincode::serialize(&meta).map_err(|e| StorageIOError::write(&*e))?;
+        self.meta_put_batch(&[
+            (SNAPSHOT_META_KEY, snap_meta_bytes.as_slice()),
+            (SNAPSHOT_DATA_KEY, data.as_slice()),
+        ])
+        .map_err(|e| StorageIOError::write(&e))?;
+
         let snapshot = StoredSnapshot {
             meta: meta.clone(),
             data: data.clone(),
@@ -448,11 +539,151 @@ impl openraft::RaftSnapshotBuilder<TypeConfig> for Arc<RocksLogStore> {
 
         // Now safe to await
         let mut current = self.current_snapshot.write().await;
-        *current = Some(snapshot);
+        *current = SnapshotCache::Loaded(Some(snapshot));
 
         Ok(openraft::storage::Snapshot {
             meta,
             snapshot: Box::new(std::io::Cursor::new(data)),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openraft::{CommittedLeaderId, EntryPayload, Membership, RaftSnapshotBuilder};
+    use std::collections::{BTreeMap, BTreeSet};
+    use synaptica_storage::engine::StorageConfig;
+
+    #[tokio::test]
+    async fn test_snapshot_persists_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_id = LogId::new(CommittedLeaderId::new(1, 1), 3);
+
+        {
+            let storage =
+                Arc::new(StorageEngine::open(dir.path(), &StorageConfig::default()).unwrap());
+            let mut store = Arc::new(RocksLogStore::new(storage));
+
+            let mut nodes = BTreeMap::new();
+            nodes.insert(
+                1u64,
+                BasicNode {
+                    addr: "127.0.0.1:9191".to_string(),
+                },
+            );
+            let membership = Membership::new(vec![BTreeSet::from([1u64])], nodes);
+            let entry = Entry {
+                log_id,
+                payload: EntryPayload::Membership(membership),
+            };
+            store.apply_to_state_machine(&[entry]).await.unwrap();
+
+            let mut builder = store.get_snapshot_builder().await;
+            let built = builder.build_snapshot().await.unwrap();
+            assert_eq!(built.meta.last_log_id, Some(log_id));
+        }
+
+        // Reopen from disk and verify snapshot + applied membership survived restart
+        let storage =
+            Arc::new(StorageEngine::open(dir.path(), &StorageConfig::default()).unwrap());
+        let mut reopened = Arc::new(RocksLogStore::new(storage));
+
+        let (last_applied, last_membership) = reopened.last_applied_state().await.unwrap();
+        assert_eq!(last_applied, Some(log_id));
+        assert_eq!(last_membership.log_id(), &Some(log_id));
+
+        let snap = reopened
+            .get_current_snapshot()
+            .await
+            .unwrap()
+            .expect("persisted snapshot must survive restart");
+        assert_eq!(snap.meta.last_log_id, Some(log_id));
+        assert_eq!(snap.meta.last_membership.log_id(), &Some(log_id));
+    }
+
+    #[tokio::test]
+    async fn test_install_snapshot_persists_atomically_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_log_id = LogId::new(CommittedLeaderId::new(2, 1), 7);
+        let payload = b"snapshot-bytes".to_vec();
+
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            1u64,
+            BasicNode {
+                addr: "127.0.0.1:9191".to_string(),
+            },
+        );
+        let membership = Membership::new(vec![BTreeSet::from([1u64])], nodes);
+        let meta = SnapshotMeta {
+            last_log_id: Some(snap_log_id),
+            last_membership: StoredMembership::new(Some(snap_log_id), membership),
+            snapshot_id: "snap-7".to_string(),
+        };
+
+        {
+            let storage =
+                Arc::new(StorageEngine::open(dir.path(), &StorageConfig::default()).unwrap());
+            let mut store = Arc::new(RocksLogStore::new(storage));
+            store
+                .install_snapshot(&meta, Box::new(std::io::Cursor::new(payload.clone())))
+                .await
+                .unwrap();
+        }
+
+        let storage =
+            Arc::new(StorageEngine::open(dir.path(), &StorageConfig::default()).unwrap());
+        let mut reopened = Arc::new(RocksLogStore::new(storage));
+
+        let (last_applied, last_membership) = reopened.last_applied_state().await.unwrap();
+        assert_eq!(last_applied, Some(snap_log_id));
+        assert_eq!(last_membership.log_id(), &Some(snap_log_id));
+
+        let snap = reopened
+            .get_current_snapshot()
+            .await
+            .unwrap()
+            .expect("installed snapshot must survive restart");
+        assert_eq!(snap.meta.snapshot_id, "snap-7");
+        assert_eq!(snap.snapshot.into_inner(), payload);
+    }
+
+    #[tokio::test]
+    async fn test_missing_snapshot_data_returns_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_log_id = LogId::new(CommittedLeaderId::new(1, 1), 4);
+        let meta: SnapshotMeta<NodeId, BasicNode> = SnapshotMeta {
+            last_log_id: Some(snap_log_id),
+            last_membership: StoredMembership::default(),
+            snapshot_id: "snap-missing-data".to_string(),
+        };
+
+        let storage =
+            Arc::new(StorageEngine::open(dir.path(), &StorageConfig::default()).unwrap());
+        let meta_bytes = bincode::serialize(&meta).unwrap();
+        storage.raft_meta_put(SNAPSHOT_META_KEY, &meta_bytes).unwrap();
+
+        let mut store = Arc::new(RocksLogStore::new(storage));
+        assert!(
+            store.get_current_snapshot().await.is_err(),
+            "missing snapshot data key with present metadata must fail"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_corrupt_snapshot_meta_returns_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage =
+            Arc::new(StorageEngine::open(dir.path(), &StorageConfig::default()).unwrap());
+        storage
+            .raft_meta_put(SNAPSHOT_META_KEY, b"not-valid-bincode")
+            .unwrap();
+
+        let mut store = Arc::new(RocksLogStore::new(storage));
+        assert!(
+            store.get_current_snapshot().await.is_err(),
+            "corrupt snapshot metadata must propagate deserialization error"
+        );
     }
 }

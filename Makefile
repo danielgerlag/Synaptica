@@ -3,7 +3,7 @@
 
 .PHONY: all build build-server build-ui clean test test-server test-ui \
         run run-server run-ui dev dev-server dev-ui install-ui \
-        lint bench help
+        lint bench verify-tla help
 
 # ─── Configuration ───────────────────────────────────────────────────
 CARGO       := cargo
@@ -54,6 +54,9 @@ test-cluster: ## Run cluster layer tests only
 
 test-integration: ## Run integration tests only
 	$(CARGO) test --test gql_compliance_tests --test cluster_tests
+
+verify-tla: ## Run TLC model checker on all TLA+ specifications (requires Docker)
+	./tla/run-tlc.sh
 
 # ─── Run Targets ─────────────────────────────────────────────────────
 run: build ## Build everything and launch server with UI
